@@ -1,0 +1,14 @@
+{
+  "name": "exhibit-dns-station",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "engines": {"node":"22.23.4","npm":"10.9.9"},
+  "packageManager": "npm@10.9.9",
+  "scripts": {
+    "start": "node ops/cli.js",
+    "test": "node --test tests/*.test.js",
+    "build": "node ops/build.js",
+    "acceptance": "node ops/acceptance.js"
+  }
+}
