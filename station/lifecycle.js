@@ -1,4 +1,4 @@
-import { verifyPolicy } from '../policy/document.js';
+import { verifyPolicy, slotHorizon } from '../policy/document.js';
 import { check, fields, integer, MAX_SERIAL } from '../policy/shape.js';
 import { recordChange } from './repository.js';
 
@@ -16,6 +16,115 @@ function stored(q, serial, station, key) {
   check(verified.digest === raw.digest && verified.document.serial === serial,
     'revision_integrity', 'Stored policy differs from its pinned digest');
   return verified;
+}
+
+export { stored };
+
+function slotGroups(document) {
+  const groups = new Map();
+  for (const record of document.records) {
+    const key = record.profile + '/' + record.name;
+    const group = groups.get(key);
+    if (group) {
+      group.push(record);
+    } else {
+      groups.set(key, [record]);
+    }
+  }
+  return groups;
+}
+
+// A name uses the handoff model once any revision gives it more than one named slot.
+// Single-slot names keep the original whole-directory replacement semantics.
+function handoffNames(...documents) {
+  const names = new Set();
+  for (const document of documents) {
+    if (!document) {
+      continue;
+    }
+    for (const [key, slots] of slotGroups(document)) {
+      if (slots.length > 1) {
+        names.add(key);
+      }
+    }
+  }
+  return names;
+}
+
+// Published commitments cannot be rewritten by a future revision: once a slot has gone
+// live, its start time and address holder are frozen, its window may only be shortened
+// (an early teardown), and any continuation may not exceed the horizon already promised.
+function checkHandoffContinuity(previous, candidate, now) {
+  if (!previous) {
+    return;
+  }
+  const before = slotGroups(previous.document);
+  const after = slotGroups(candidate.document);
+  for (const key of handoffNames(previous.document, candidate.document)) {
+    const oldSlots = new Map((before.get(key) ?? []).map((slot) => [slot.slot, slot]));
+    const newSlots = new Map((after.get(key) ?? []).map((slot) => [slot.slot, slot]));
+    for (const [slotId, next] of newSlots) {
+      const old = oldSlots.get(slotId);
+      if (!old) {
+        continue;
+      }
+      const wasLive = now >= old.startsAt;
+      if (wasLive) {
+        check(next.startsAt === old.startsAt, 'commitment_rewritten',
+          'A live slot start time has already been promised and cannot be moved');
+        check(JSON.stringify(next.addresses) === JSON.stringify(old.addresses),
+          'commitment_rewritten', 'A live slot service holder has already been promised and cannot change');
+        check(next.endsAt <= old.endsAt, 'commitment_rewritten',
+          'A live slot window can only be shortened for an early teardown');
+        if (old.holdUntil !== null) {
+          // Early teardown may shorten a published continuation, but it can never
+          // be pushed past the horizon already served to cached holders.
+          check(next.holdUntil !== null && next.holdUntil <= old.holdUntil, 'commitment_rewritten',
+            'A published continuation window cannot be extended beyond its cached horizon');
+        }
+        // The redeemable horizon (including a published continuation) can never be
+        // pushed beyond what the previous revision already committed to holders.
+        check(slotHorizon(next) <= slotHorizon(old), 'commitment_rewritten',
+          'A future revision cannot extend the cache horizon already served to holders');
+      }
+    }
+  }
+}
+
+function handoffFacts(previous, candidate, now) {
+  if (!previous) {
+    return { handoffNames: [], earlyTeardowns: [], handoffs: [] };
+  }
+  const names = [...handoffNames(previous.document, candidate.document)].sort();
+  const before = slotGroups(previous.document);
+  const after = slotGroups(candidate.document);
+  const earlyTeardowns = [];
+  for (const key of names) {
+    const oldSlots = new Map((before.get(key) ?? []).map((slot) => [slot.slot, slot]));
+    for (const slot of after.get(key) ?? []) {
+      const old = oldSlots.get(slot.slot);
+      if (old && now >= old.startsAt && slot.endsAt < old.endsAt) {
+        earlyTeardowns.push({
+          key, slot: slot.slot, promisedEndsAt: old.endsAt,
+          revisedEndsAt: slot.endsAt, horizon: slotHorizon(slot),
+        });
+      }
+    }
+  }
+  const handoffs = [];
+  for (const [key, slots] of after) {
+    if (!names.includes(key)) {
+      continue;
+    }
+    const ordered = slots.slice().sort((left, right) => left.startsAt - right.startsAt);
+    for (let index = 0; index + 1 < ordered.length; index += 1) {
+      handoffs.push({
+        key, from: ordered[index].slot, to: ordered[index + 1].slot,
+        successorStartsAt: ordered[index + 1].startsAt, horizon: slotHorizon(ordered[index]),
+      });
+    }
+  }
+  return { handoffNames: names, earlyTeardowns, handoffs };
 }
 
 export function verifiedActive(q, identity, serial) {
@@ -66,8 +175,12 @@ export function activate(q, identity, options, now) {
     const verified = stored(q, serial, identity.name, identity.key);
     check(verified.document.notBefore <= now && now < verified.document.notAfter,
       'activation_window', 'Policy is outside its effective window');
+    const predecessor = stored(q, state.active, identity.name, identity.key);
+    checkHandoffContinuity(predecessor, verified, now);
     q.run('UPDATE station SET active = ?, staged = NULL, last_change = ? WHERE singleton = 1', serial, now);
-    recordChange(q, now, 'activated', serial, state.active, { digest: verified.digest });
+    recordChange(q, now, 'activated', serial, state.active, {
+      digest: verified.digest, ...handoffFacts(predecessor, verified, now),
+    });
     return { serial, digest: verified.digest, replay: false };
   });
 }

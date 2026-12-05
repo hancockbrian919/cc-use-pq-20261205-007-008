@@ -1,8 +1,21 @@
 import { inZone } from './shape.js';
+import { slotHorizon, slotRedeemableAt } from './document.js';
 
-function mapRecords(profiles, records) {
-  return new Map(records.filter((record) => profiles.has(record.profile))
-    .map((record) => [record.profile + '/' + record.name, record]));
+function groupRecords(profiles, records) {
+  const groups = new Map();
+  for (const record of records.filter((entry) => profiles.has(entry.profile))) {
+    const key = record.profile + '/' + record.name;
+    const group = groups.get(key);
+    if (group) {
+      group.push(record);
+    } else {
+      groups.set(key, [record]);
+    }
+  }
+  for (const slots of groups.values()) {
+    slots.sort((left, right) => left.startsAt - right.startsAt);
+  }
+  return groups;
 }
 
 function scopes(document) {
@@ -22,29 +35,76 @@ function changeScope(id, prior, next) {
 }
 
 function available(record, policy, at) {
-  return record && at >= policy.notBefore && at < policy.notAfter &&
-    at >= record.startsAt && at < record.endsAt;
+  return record && at >= policy.notBefore && at < policy.notAfter && slotRedeemableAt(record, at);
+}
+
+function reachableAddresses(slots, policy, at) {
+  // The newest slot that owns the name at `at` is what a fresh query receives.
+  let chosen = null;
+  for (const slot of slots ?? []) {
+    if (available(slot, policy, at) && (!chosen || slot.startsAt >= chosen.startsAt)) {
+      chosen = slot;
+    }
+  }
+  return chosen ? chosen.addresses : [];
+}
+
+function handoffSummary(slots) {
+  const handoffs = [];
+  for (let index = 0; index + 1 < slots.length; index += 1) {
+    const current = slots[index];
+    const next = slots[index + 1];
+    handoffs.push({
+      from: current.slot, to: next.slot,
+      successorStartsAt: next.startsAt,
+      overlap: next.startsAt < current.endsAt,
+      horizon: slotHorizon(current),
+      heldUntil: current.holdUntil,
+    });
+  }
+  return handoffs;
 }
 
 function changeRecord(key, before, after, active, candidate, at) {
-  const old = before.get(key);
-  const next = after.get(key);
-  const visibleBefore = Boolean(available(old, active, at));
-  const visibleAfter = Boolean(available(next, candidate, at));
+  const oldSlots = before ?? [];
+  const nextSlots = after ?? [];
+  const visibleBefore = oldSlots.some((slot) => available(slot, active, at));
+  const visibleAfter = nextSlots.some((slot) => available(slot, candidate, at));
   const reachable = {
-    before: visibleBefore ? old.addresses : [],
-    after: visibleAfter ? next.addresses : [],
+    before: reachableAddresses(oldSlots, active, at),
+    after: reachableAddresses(nextSlots, candidate, at),
   };
-  const different = JSON.stringify(old) !== JSON.stringify(next) || visibleBefore !== visibleAfter;
+  const signature = (slots) => JSON.stringify((slots ?? []).map((slot) => [
+    slot.slot, slot.addresses, slot.startsAt, slot.endsAt, slot.holdUntil,
+  ]));
+  const different = signature(oldSlots) !== signature(nextSlots) || visibleBefore !== visibleAfter;
   if (!different) {
     return null;
   }
+  const name = (nextSlots[0] ?? oldSlots[0]).name;
+  const profile = (nextSlots[0] ?? oldSlots[0]).profile;
+  const multiSlot = oldSlots.length > 1 || nextSlots.length > 1;
+  const beforeSet = new Set(oldSlots.flatMap((slot) => slot.addresses));
+  const afterSet = new Set(nextSlots.flatMap((slot) => slot.addresses));
   return {
-    name: (next ?? old).name, profile: (next ?? old).profile,
-    change: !old ? 'added' : !next ? 'removed' : 'modified',
-    reachable, ttl: { before: old?.ttl ?? null, after: next?.ttl ?? null },
+    name, profile,
+    change: !oldSlots.length ? 'added' : !nextSlots.length ? 'removed' : 'modified',
+    slots: {
+      before: oldSlots.map((slot) => ({
+        slot: slot.slot, startsAt: slot.startsAt, endsAt: slot.endsAt,
+        horizon: slotHorizon(slot), ttl: slot.ttl, addresses: slot.addresses,
+      })),
+      after: nextSlots.map((slot) => ({
+        slot: slot.slot, startsAt: slot.startsAt, endsAt: slot.endsAt,
+        horizon: slotHorizon(slot), ttl: slot.ttl, addresses: slot.addresses,
+      })),
+    },
+    handoffs: handoffSummary(nextSlots),
+    reachable,
+    ttl: { before: oldSlots.at(-1)?.ttl ?? null, after: nextSlots.at(-1)?.ttl ?? null },
+    multiSlot,
     cutoverRisk: visibleBefore && (
-      !visibleAfter || old.addresses.some((address) => !next.addresses.includes(address))
+      !visibleAfter || [...beforeSet].some((address) => !afterSet.has(address))
     ),
   };
 }
@@ -54,18 +114,22 @@ export function preview({ at, before, after }) {
   const nextScope = scopes(after);
   const scopeChanges = [...new Set([...priorScope.keys(), ...nextScope.keys()])].sort()
     .map((id) => changeScope(id, priorScope.get(id), nextScope.get(id))).filter(Boolean);
-  const prior = mapRecords(priorScope, before?.records ?? []);
-  const next = mapRecords(nextScope, after.records);
+  const prior = groupRecords(priorScope, before?.records ?? []);
+  const next = groupRecords(nextScope, after.records);
   const recordChanges = [...new Set([...prior.keys(), ...next.keys()])].sort()
-    .map((key) => changeRecord(key, prior, next, before, after, at)).filter(Boolean);
+    .map((key) => changeRecord(key, prior.get(key), next.get(key), before, after, at)).filter(Boolean);
+  const handoffPlans = recordChanges.flatMap((entry) => entry.handoffs.map((handoff) => ({
+    profile: entry.profile, name: entry.name, ...handoff,
+  })));
   const impact = {
     scopeChanges: scopeChanges.length,
     recordChanges: recordChanges.length,
     interruptedRecords: recordChanges.filter((record) => record.cutoverRisk).length,
+    handoffs: handoffPlans.length,
   };
   return {
     at, active: before?.serial ?? null, candidate: after.serial,
     candidateReady: after.notBefore <= at && at < after.notAfter,
-    impact, scopeChanges, recordChanges,
+    impact, scopeChanges, recordChanges, handoffPlans,
   };
 }

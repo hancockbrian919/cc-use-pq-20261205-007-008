@@ -18,7 +18,15 @@ npm run acceptance
 
 每个解析台的 SQLite 文件在首次打开时绑定解析台名与 Ed25519 公钥指纹。公钥使用 PEM，签发私钥应在管理端保护。策略 `version` 为 1，`station` 对应解析台名，`serial` 为正整数，`notBefore` 和 `notAfter` 为 UTC 毫秒。有效期至多十四天。时间窗口包含起点，排除终点。
 
-`profiles` 至多 32 项。每项含 `id` 与 `zones`。一个分区允许的后缀位于 `event.test`，后缀边界按完整标签匹配。`records` 每项指定 `name`、`profile`、`ttl`、`startsAt`、`endsAt` 和 `addresses`。记录的窗口须在策略窗口内，名称须属于其分区。每个分区同名至多一条记录，每条可有 1 至 24 个 IPv4 地址，TTL 为 1 至 300 秒。相同名称允许在两个授权分区取得不同地址。签发会归一化列表顺序后签名，输出由 `document` 和 `signature` 构成。
+`profiles` 至多 32 项。每项含 `id` 与 `zones`。一个分区允许的后缀位于 `event.test`，后缀边界按完整标签匹配。`records` 每项指定 `name`、`profile`、`ttl`、`startsAt`、`endsAt` 和 `addresses`。记录的窗口须在策略窗口内，名称须属于其分区。每条可有 1 至 24 个 IPv4 地址，TTL 为 1 至 300 秒。相同名称允许在两个授权分区取得不同地址。签发会归一化列表顺序后签名，输出由 `document` 和 `signature` 构成。
+
+### 同名活动时段交接
+
+同一分区、同一名称在一天中可能先后承载两个活动（上午作品导引、下午另一场活动），两者各有获批地址与使用时间。记录可用可选 `slot` 标识（缺省为 `primary`）区分同一名称下的不同时段；同一 `profile`/`name` 允许携带多条不同 `slot` 的记录，按 `startsAt` 排序构成一次发布计划内的交接链，其他名称仍按单条记录照常解析。
+
+- 相邻 slot 的主服务窗口默认不得重叠。确需两段同时继续（前一场提前撤场、少数已开始的操作仍要完成）时，由退场 slot 显式给出 `holdUntil`：它声明旧地址在确切边界前仍可兑现。`holdUntil` 不得早于本 slot 的 `endsAt`，其超出本窗口的并行部分至多 300 秒（与可对外承诺的最长 TTL 同界），且不得越过后继 slot 的可兑现终点；没有后继 slot 的记录不允许声明 `holdUntil`。
+- 解析在后继 slot 起点起只返回新活动地址，新入口永远拿不到已退场地址；后继未开始而旧 slot 仍在其窗口或延续期内时，继续兑现旧地址，并在答复中标记 `holding`。答复 TTL 始终按所选 slot 自身剩余可兑现时间与策略到期夹紧，新活动不会因为贴近切换而得到一个即将失效的长缓存。窗口之间没有任何 slot 可兑现时返回 NXDOMAIN。
+- 已对外承诺不可被未来版本反向改写：激活新版本时，已经生效的 slot 其起点与地址集被锁定，服务窗口只允许缩短（提前撤场），延续期不得超过上一版已承诺的终点；尚未生效的 slot 仍可临时改期。激活事件会登记 `earlyTeardowns`（承诺终点、修订终点与延续边界）和 `handoffs` 等交接事实。历史版本连同签名、摘要与生命周期事件只追加保存，事后 `revision` 与 `explain` 读到的是当时实际承诺，而不是最新改期。
 
 ```json
 {
@@ -29,8 +37,12 @@ npm run acceptance
   "notAfter": 1796503600000,
   "profiles": [{"id":"visitor","zones":["public.event.test"]}],
   "records": [
-    {"name":"schedule.public.event.test","profile":"visitor","ttl":30,
-     "startsAt":1796500000000,"endsAt":1796503600000,"addresses":["192.0.2.8"]}
+    {"name":"mainscreen.public.event.test","profile":"visitor","slot":"guide","ttl":30,
+     "startsAt":1796500000000,"endsAt":1796501800000,"holdUntil":1796501980000,
+     "addresses":["203.0.113.10"]},
+    {"name":"mainscreen.public.event.test","profile":"visitor","slot":"forum","ttl":20,
+     "startsAt":1796501920000,"endsAt":1796503000000,
+     "addresses":["203.0.113.20"]}
   ]
 }
 ```
@@ -48,10 +60,10 @@ node ops/cli.js query --port 8053 --name schedule.public.event.test
 ## 切换、查询和退场
 
 - `stage` 校验签名、解析台名、策略范围和序号，然后保存候选。再次上传同一文件可查到原答复。同序号换文件会失败，小于已接收水位的未知序号也会失败。
-- `preview --at <UTC毫秒>` 对照当前和候选版本，列出授权后缀及目录变化、候选在该时刻可否生效，以及可能中断的名称和地址。预览不提交状态。
+- `preview --at <UTC毫秒>` 对照当前和候选版本，列出授权后缀及目录变化、候选在该时刻可否生效，以及可能中断的名称和地址；同名多 slot 的发布还会汇总 `handoffPlans`（交接双方、后继起点、是否并行、旧 slot 可兑现终点）。预览不提交状态。
 - `activate --serial <候选> --expects <当前或none>` 只在候选有效窗口内生效，要求当前版本仍和操作时的预期一致。值班员可以重试已成功的同一请求。旧版只留历史，无法重新激活。
 - `withdraw --serial <当前> --reason <原因>` 撤下当前策略。原因可用 `operator-stop`、`event-ended` 或 `configuration-error`。到期也停止服务，首次观察到到期时会持久登记。新查询无法用旧版本回退。已发出的 DNS 缓存应由客户端按 TTL 失效，撤回无法远程删除客户端持有的回答。
-- `status` 给出当前和候选的摘要和状态，`revision --serial <序号>` 给出历史版本及其活动。 `explain --profile <分区> --name <名称>` 给本地运维解释该查询的授权后缀和记录窗口，`changes --after <事件号> --limit <数量>` 按事件顺序翻页。
+- `status` 给出当前和候选的摘要和状态，`revision --serial <序号>` 给出历史版本及其活动。 `explain --profile <分区> --name <名称>` 给本地运维解释该查询的授权后缀、名称下各 slot 的窗口与状态（`waiting`/`live`/`holding`/`closed`）、当前会被选中的 slot 与上一版本对该名称的实际承诺，`changes --after <事件号> --limit <数量>` 按事件顺序翻页。
 - `counters --from <UTC毫秒> --through <UTC毫秒>` 查询最近 72 小时内按分钟、策略代、分区、传输和解析决定聚合的计数。可选 `--profile`。统计不含查询名称与客户端地址，按批提交。宕机可能丢失尚未提交的计数。 `audit` 校验持久策略签名及其生命周期记录，出现不一致时返回非零退出。
 - 业务判断依赖解析台的可信本机时间。运行期间或相对上一次持久策略变化发现时间回拨时，会返回服务不可用。没有观察到的回拨无法从离线数据库独立推定。
 
